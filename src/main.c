@@ -1,123 +1,181 @@
 /*
- * Juego 1: Rotación de Cuadro
+ * Juego 2: Calculadora Interactiva
  *
- * Un "cuadro" (arco de segmentos) rota en 4 posiciones por los dos
- * displays de 7 segmentos. Los LEDs indican el nivel de velocidad.
+ * Ingresa dos números de 6 bits via LEDs (binario). El display muestra
+ * su valor en hexadecimal en tiempo real. Soporta suma y resta.
  *
- *   PA10 → Aumentar velocidad   (más LEDs encendidos)
- *   PA11 → Disminuir velocidad  (menos LEDs)
- *   PA12 → Cambiar dirección    (horario ↔ antihorario)
- *   PA15 → Pausa / Reanudar
+ * La misma función de cada botón cambia según el estado de la FSM:
  *
- * Posiciones de rotación (sentido horario):
- *   POS_0: cuadro superior en dígito DERECHO
- *   POS_1: cuadro superior en dígito IZQUIERDO
- *   POS_2: cuadro inferior en dígito IZQUIERDO
- *   POS_3: cuadro inferior en dígito DERECHO
+ *  Estado         │ PA10          │ PA11          │ PA12       │ PA15
+ *  ───────────────┼───────────────┼───────────────┼────────────┼──────────────
+ *  INPUT_A / _B   │ cursor ←      │ cursor →      │ toggle bit │ confirmar
+ *  SELECT_OP      │ alternar S/r  │ alternar S/r  │ (nada)     │ confirmar
+ *  RESULT         │ (nada)        │ (nada)        │ (nada)     │ reiniciar
  *
- * Cada game file reemplaza src/main.c manteniendo el resto del proyecto.
+ * Decisión de diseño – resultados negativos:
+ *   La resta puede dar un resultado negativo (rango: -63 a +63).
+ *   Se muestra en complemento a 2 de 8 bits en hexadecimal.
+ *   Ejemplo: 0 - 63 = -63 → 0xC1 → se muestra "C1".
+ *   Esto es consistente con la representación estándar en sistemas embebidos.
  */
 
 #include "apm32f10x.h"
 #include "apm32_config.h"
 
 /* ================================================================
- * Patrones de segmento
- * bit0=a(top) 1=b(top-R) 2=c(bot-R) 3=d(bot) 4=e(bot-L) 5=f(top-L) 6=g(mid)
+ * Patrones de segmento hexadecimal (0-9, A-F)
+ * bit0=a 1=b 2=c 3=d 4=e 5=f 6=g
  * ================================================================ */
-#define SEG_UPPER  0x63u   /* a,b,f,g  → cuadro superior: 0b01100011 */
-#define SEG_LOWER  0x5Cu   /* c,d,e,g  → cuadro inferior: 0b01011100 */
-#define SEG_OFF    0x00u
+static const uint8_t HEX_SEG[16] = {
+    0x3F, /* 0: a,b,c,d,e,f   */
+    0x06, /* 1: b,c            */
+    0x5B, /* 2: a,b,d,e,g      */
+    0x4F, /* 3: a,b,c,d,g      */
+    0x66, /* 4: b,c,f,g        */
+    0x6D, /* 5: a,c,d,f,g      */
+    0x7D, /* 6: a,c,d,e,f,g    */
+    0x07, /* 7: a,b,c          */
+    0x7F, /* 8: todos          */
+    0x6F, /* 9: a,b,c,d,f,g    */
+    0x77, /* A: a,b,c,e,f,g    */
+    0x7C, /* b: c,d,e,f,g      */
+    0x39, /* C: a,d,e,f        */
+    0x5E, /* d: b,c,d,e,g      */
+    0x79, /* E: a,d,e,f,g      */
+    0x71, /* F: a,e,f,g        */
+};
+
+#define SEG_S    0x6Du  /* 'S' = suma  (= dígito 5)     */
+#define SEG_r    0x50u  /* 'r' = resta (e,g)             */
+#define SEG_OFF  0x00u
 
 /* ================================================================
  * FSM
  * ================================================================ */
-typedef enum { POS_0, POS_1, POS_2, POS_3, POS__N } State;
-
 typedef enum {
-    EV_NONE,
-    EV_TICK_CW,     /* timer: avanzar horario      */
-    EV_TICK_CCW,    /* timer: avanzar antihorario  */
-    EV_SPEED_UP,    /* PA10: más velocidad          */
-    EV_SPEED_DOWN,  /* PA11: menos velocidad        */
-    EV_PAUSE,       /* PA15: pausa / reanuda        */
-    EV__N
-} Event;
+    CALC_INPUT_A,   /* ingreso del primer número  */
+    CALC_SELECT_OP, /* selección de operación     */
+    CALC_INPUT_B,   /* ingreso del segundo número */
+    CALC_RESULT,    /* visualización del resultado */
+    CALC__N
+} State;
+
+/*
+ * Los eventos son los 4 botones físicos.
+ * La FSM decide qué significa cada botón en cada estado.
+ */
+typedef enum { EV_NONE, EV_BTN1, EV_BTN2, EV_BTN3, EV_BTN4, EV__N } Event;
 
 typedef void (*Action)(void);
 typedef struct { State next; Action act; } Cell;
 typedef struct { State current; const Cell (*table)[EV__N]; } FSM;
 
 /* ================================================================
- * Estado global del juego
+ * Variables globales
  * ================================================================ */
 extern volatile uint32_t msTicks;
 
-static uint8_t  display_seg[2]  = { SEG_UPPER, SEG_OFF };
-static uint8_t  display_digit   = 0;
-static uint32_t last_disp_ms    = 0;
+static uint8_t  display_seg[2] = { 0, 0 };
+static uint8_t  display_digit  = 0;
+static uint32_t last_disp_ms   = 0;
 
-static uint8_t  speed_level = 3;      /* 1 (lento) ... 6 (rápido) */
-static uint8_t  paused      = 0;
-static uint8_t  dir_cw      = 1;      /* 1 = horario, 0 = antihorario */
-static uint32_t last_rot_ms = 0;
-
-/* ms por paso de rotación según nivel (índice 0 sin uso) */
-static const uint32_t SPEED_MS[7] = { 0, 800, 500, 300, 200, 100, 50 };
-
-/* Segmentos por posición → [dig_der (unidades), dig_izq (decenas)] */
-static const uint8_t POS_SEGS[4][2] = {
-    { SEG_UPPER, SEG_OFF   },   /* POS_0 */
-    { SEG_OFF,   SEG_UPPER },   /* POS_1 */
-    { SEG_OFF,   SEG_LOWER },   /* POS_2 */
-    { SEG_LOWER, SEG_OFF   },   /* POS_3 */
-};
+static uint8_t  num_a       = 0;   /* primer operando (6 bits)  */
+static uint8_t  num_b       = 0;   /* segundo operando          */
+static uint8_t  operation   = 0;   /* 0 = suma, 1 = resta       */
+static uint8_t  cursor      = 0;   /* posición del cursor (0-5) */
+static uint8_t  current_num = 0;   /* número en edición         */
+static int16_t  result_val  = 0;   /* resultado para LEDs       */
 
 /* ================================================================
  * Acciones FSM
  * ================================================================ */
-static void act_rot(void)        { /* display se actualiza en el loop */ }
-static void act_speed_up(void)   { if (speed_level < 6) speed_level++; }
-static void act_speed_down(void) { if (speed_level > 1) speed_level--; }
-static void act_pause(void)      { paused ^= 1; }
+
+/* INPUT_A / INPUT_B */
+static void act_cursor_left(void)  { if (cursor > 0) cursor--; }
+static void act_cursor_right(void) { if (cursor < 5) cursor++; }
+static void act_toggle_bit(void)   { current_num ^= (1u << cursor); }
+
+/* INPUT_A → SELECT_OP */
+static void act_save_a(void) {
+    num_a       = current_num & 0x3Fu;
+    current_num = 0;
+    cursor      = 0;
+}
+
+/* SELECT_OP */
+static void act_toggle_op(void) { operation ^= 1; }
+
+/* SELECT_OP → INPUT_B */
+static void act_start_b(void) {
+    current_num = 0;
+    cursor      = 0;
+}
+
+/* INPUT_B → RESULT */
+static void act_compute(void) {
+    num_b = current_num & 0x3Fu;
+
+    int16_t res;
+    if (operation == 0) res = (int16_t)num_a + (int16_t)num_b;
+    else                res = (int16_t)num_a - (int16_t)num_b;
+
+    result_val = res;
+
+    /*
+     * Representación en display:
+     *  Positivo (0 a 126): hex directo, ej. 126 → "7E"
+     *  Negativo (-1 a -63): complemento a 2 de 8 bits, ej. -63 → "C1"
+     *  Documentado en el informe.
+     */
+    uint8_t dr = (uint8_t)(res & 0xFF);
+    display_seg[0] = HEX_SEG[dr & 0x0Fu];
+    display_seg[1] = HEX_SEG[(dr >> 4) & 0x0Fu];
+}
+
+/* RESULT → INPUT_A */
+static void act_reset(void) {
+    num_a = num_b = operation = cursor = current_num = 0;
+    result_val = 0;
+}
 
 /* ================================================================
  * Tabla de transición
- * Las transiciones CW y CCW permiten que el mismo cuadro rote en
- * ambas direcciones sin duplicar los 4 estados.
+ *
+ * La misma tecla tiene distinto efecto según el estado.
+ * Celdas con act=NULL son transiciones válidas sin efecto lateral.
  * ================================================================ */
-static const Cell rot_table[POS__N][EV__N] = {
-    [POS_0] = {
-        [EV_NONE]       = { POS_0, NULL           },
-        [EV_TICK_CW]    = { POS_1, act_rot        },
-        [EV_TICK_CCW]   = { POS_3, act_rot        },
-        [EV_SPEED_UP]   = { POS_0, act_speed_up   },
-        [EV_SPEED_DOWN] = { POS_0, act_speed_down },
-        [EV_PAUSE]      = { POS_0, act_pause      },
+static const Cell calc_table[CALC__N][EV__N] = {
+
+    [CALC_INPUT_A] = {
+        [EV_NONE] = { CALC_INPUT_A,   NULL           },
+        [EV_BTN1] = { CALC_INPUT_A,   act_cursor_left  }, /* cursor ← */
+        [EV_BTN2] = { CALC_INPUT_A,   act_cursor_right }, /* cursor → */
+        [EV_BTN3] = { CALC_INPUT_A,   act_toggle_bit   }, /* toggle   */
+        [EV_BTN4] = { CALC_SELECT_OP, act_save_a       }, /* confirmar A */
     },
-    [POS_1] = {
-        [EV_NONE]       = { POS_1, NULL           },
-        [EV_TICK_CW]    = { POS_2, act_rot        },
-        [EV_TICK_CCW]   = { POS_0, act_rot        },
-        [EV_SPEED_UP]   = { POS_1, act_speed_up   },
-        [EV_SPEED_DOWN] = { POS_1, act_speed_down },
-        [EV_PAUSE]      = { POS_1, act_pause      },
+
+    [CALC_SELECT_OP] = {
+        [EV_NONE] = { CALC_SELECT_OP, NULL           },
+        [EV_BTN1] = { CALC_SELECT_OP, act_toggle_op  }, /* S ↔ r */
+        [EV_BTN2] = { CALC_SELECT_OP, act_toggle_op  }, /* S ↔ r */
+        [EV_BTN3] = { CALC_SELECT_OP, NULL           }, /* sin efecto */
+        [EV_BTN4] = { CALC_INPUT_B,   act_start_b    }, /* confirmar op */
     },
-    [POS_2] = {
-        [EV_NONE]       = { POS_2, NULL           },
-        [EV_TICK_CW]    = { POS_3, act_rot        },
-        [EV_TICK_CCW]   = { POS_1, act_rot        },
-        [EV_SPEED_UP]   = { POS_2, act_speed_up   },
-        [EV_SPEED_DOWN] = { POS_2, act_speed_down },
-        [EV_PAUSE]      = { POS_2, act_pause      },
+
+    [CALC_INPUT_B] = {
+        [EV_NONE] = { CALC_INPUT_B,  NULL           },
+        [EV_BTN1] = { CALC_INPUT_B,  act_cursor_left  },
+        [EV_BTN2] = { CALC_INPUT_B,  act_cursor_right },
+        [EV_BTN3] = { CALC_INPUT_B,  act_toggle_bit   },
+        [EV_BTN4] = { CALC_RESULT,   act_compute      }, /* calcular */
     },
-    [POS_3] = {
-        [EV_NONE]       = { POS_3, NULL           },
-        [EV_TICK_CW]    = { POS_0, act_rot        },
-        [EV_TICK_CCW]   = { POS_2, act_rot        },
-        [EV_SPEED_UP]   = { POS_3, act_speed_up   },
-        [EV_SPEED_DOWN] = { POS_3, act_speed_down },
-        [EV_PAUSE]      = { POS_3, act_pause      },
+
+    [CALC_RESULT] = {
+        [EV_NONE] = { CALC_RESULT,   NULL           },
+        [EV_BTN1] = { CALC_RESULT,   NULL           }, /* sin efecto */
+        [EV_BTN2] = { CALC_RESULT,   NULL           },
+        [EV_BTN3] = { CALC_RESULT,   NULL           },
+        [EV_BTN4] = { CALC_INPUT_A,  act_reset      }, /* reiniciar */
     },
 };
 
@@ -125,32 +183,27 @@ static const Cell rot_table[POS__N][EV__N] = {
  * Motor FSM
  * ================================================================ */
 static void fsm_dispatch(FSM *fsm, Event ev) {
-    if (ev >= EV__N || fsm->current >= POS__N) return;
+    if (ev >= EV__N || fsm->current >= CALC__N) return;
     const Cell *c = &fsm->table[fsm->current][ev];
     fsm->current = c->next;
     if (c->act) c->act();
 }
 
 /* ================================================================
- * Hardware: display no-bloqueante (refresca cada 5 ms)
- * Cada dígito recibe 5 ms de tiempo activo → 100 Hz total.
+ * Hardware: display no-bloqueante
  * ================================================================ */
 static void display_tick(void) {
     if (msTicks - last_disp_ms < 5) return;
     last_disp_ms = msTicks;
-
-    /* Anti-ghosting: apagar transistores antes de cambiar segmentos */
     GPIOB->ODATA |= (1u << 8) | (1u << 9);
-    /* Escribir patrón invertido (ánodo común: 0 = segmento ON) */
     GPIOA->ODATA  = (GPIOA->ODATA & ~0xFFu) | (~display_seg[display_digit] & 0xFFu);
-    /* Activar el transistor del dígito activo */
-    if (display_digit == 0) GPIOB->ODATA &= ~(1u << 8);  /* dígito derecho  */
-    else                    GPIOB->ODATA &= ~(1u << 9);  /* dígito izquierdo */
+    if (display_digit == 0) GPIOB->ODATA &= ~(1u << 8);
+    else                    GPIOB->ODATA &= ~(1u << 9);
     display_digit ^= 1;
 }
 
 /* ================================================================
- * Hardware: LEDs (packed = 6 bits, bit0 → PB12, bit5 → PA9)
+ * Hardware: LEDs (packed = 6 bits, bit0→PB12 … bit5→PA9)
  * ================================================================ */
 static void set_leds(uint8_t packed) {
     GPIOB->ODATA = (GPIOB->ODATA & ~(0xFu << 12)) | ((packed & 0x0Fu) << 12);
@@ -158,7 +211,7 @@ static void set_leds(uint8_t packed) {
 }
 
 /* ================================================================
- * Hardware: debounce no-bloqueante (detección de flanco con 20 ms)
+ * Hardware: debounce no-bloqueante
  * ================================================================ */
 static uint8_t debounce(uint16_t pin) {
     static uint16_t estado     = 0xFFFF;
@@ -167,8 +220,8 @@ static uint8_t debounce(uint16_t pin) {
     uint8_t solt = (estado & (1u << pin)) != 0;
     if (pres) {
         if (solt && (msTicks - ultimo[pin]) > 20) {
-            estado      &= ~(1u << pin);
-            ultimo[pin]  = msTicks;
+            estado     &= ~(1u << pin);
+            ultimo[pin] = msTicks;
             return 1;
         }
     } else {
@@ -181,49 +234,91 @@ static uint8_t debounce(uint16_t pin) {
 }
 
 /* ================================================================
+ * Lógica de display según estado
+ * ================================================================ */
+static void update_display(FSM *calc) {
+    switch (calc->current) {
+
+        case CALC_INPUT_A:
+        case CALC_INPUT_B:
+            /* Hex del número en edición (0x00-0x3F) */
+            display_seg[0] = HEX_SEG[current_num & 0x0Fu];
+            display_seg[1] = HEX_SEG[(current_num >> 4) & 0x0Fu];
+            break;
+
+        case CALC_SELECT_OP:
+            /* Mostrar 'S' (suma) o 'r' (resta) en dígito derecho */
+            display_seg[0] = operation ? SEG_r : SEG_S;
+            display_seg[1] = SEG_OFF;
+            break;
+
+        case CALC_RESULT:
+            /* display_seg ya fue calculado en act_compute(); no sobreescribir */
+            break;
+
+        default: break;
+    }
+}
+
+/* ================================================================
+ * LEDs según estado:
+ *  - INPUT:  cursor parpadea sobre el valor actual (indicador de posición)
+ *  - RESULT: muestra en binario los 6 bits bajos del resultado
+ * ================================================================ */
+static void update_leds(FSM *calc) {
+    switch (calc->current) {
+
+        case CALC_INPUT_A:
+        case CALC_INPUT_B: {
+            uint8_t leds = current_num;
+            /* Parpadeo: invertir el bit de cursor cada ~150 ms */
+            if ((msTicks / 150u) % 2u == 0u) leds ^= (1u << cursor);
+            set_leds(leds);
+            break;
+        }
+
+        case CALC_RESULT: {
+            uint8_t leds = (result_val < 0) ? 0u : (uint8_t)(result_val & 0x3Fu);
+            set_leds(leds);
+            break;
+        }
+
+        default:
+            set_leds(0);
+            break;
+    }
+}
+
+/* ================================================================
  * main
  * ================================================================ */
 int main(void) {
     APM32_Init();
     SysTick_Init();
 
-    /* Relojes: GPIOA (bit2), GPIOB (bit3), AFIO (bit0) */
     RCM->APB2CLKEN |= (1u << 2) | (1u << 3) | (1u << 0);
-    /* Liberar PA15 desactivando JTAG pero manteniendo SWD */
     AFIO->REMAP1_B.SWJCFG = 0x2;
 
-    GPIOA->CFGLOW = 0x33333333u;  /* PA0-7:  salidas push-pull (segmentos) */
-    GPIOA->CFGHIG = 0x88888833u;  /* PA8-9:  salidas (LEDs), PA10-15: entradas */
-    GPIOB->CFGHIG = 0x33334433u;  /* PB8-9:  transistores, PB12-15: LEDs */
+    GPIOA->CFGLOW = 0x33333333u;
+    GPIOA->CFGHIG = 0x88888833u;
+    GPIOB->CFGHIG = 0x33334433u;
 
-    /* Activar pull-up en botones y apagar transistores */
     GPIOA->ODATA |= (1u << 10) | (1u << 11) | (1u << 12) | (1u << 15);
     GPIOB->ODATA |= (1u <<  8) | (1u <<  9);
 
-    FSM rot = { .current = POS_0, .table = rot_table };
+    FSM calc = { .current = CALC_INPUT_A, .table = calc_table };
 
     while (1) {
         /* ── Display: refrescar continuamente ── */
         display_tick();
-
-        /* ── Display: sincronizar con posición FSM ── */
-        display_seg[0] = POS_SEGS[rot.current][0];
-        display_seg[1] = POS_SEGS[rot.current][1];
-
-        /* ── LEDs: N LEDs = nivel N (máscara de N bits bajos) ── */
-        set_leds((1u << speed_level) - 1u);
+        update_display(&calc);
+        update_leds(&calc);
 
         /* ── Botones → eventos FSM ── */
-        if (debounce(10)) fsm_dispatch(&rot, EV_SPEED_UP);
-        if (debounce(11)) fsm_dispatch(&rot, EV_SPEED_DOWN);
-        if (debounce(12)) dir_cw ^= 1;                          /* dirección directa */
-        if (debounce(15)) fsm_dispatch(&rot, EV_PAUSE);
-
-        /* ── Timer de rotación: avanzar si no está pausado ── */
-        if (!paused && (msTicks - last_rot_ms) >= SPEED_MS[speed_level]) {
-            last_rot_ms = msTicks;
-            fsm_dispatch(&rot, dir_cw ? EV_TICK_CW : EV_TICK_CCW);
-        }
+        if (debounce(10)) fsm_dispatch(&calc, EV_BTN1);
+        if (debounce(11)) fsm_dispatch(&calc, EV_BTN2);
+        if (debounce(12)) fsm_dispatch(&calc, EV_BTN3);
+        if (debounce(15)) fsm_dispatch(&calc, EV_BTN4);
     }
     return 0;
 }
